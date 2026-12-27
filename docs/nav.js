@@ -10,7 +10,7 @@ class Nav {
     this.green = d.g.map(dec); this.water = d.w.map(dec); this.mall = dec(d.mall); this.target = this.xy(...d.t);
     this.adj = Array.from({ length: d.N }, () => []); this.C = 250; this.grid = new Map();
     // Yürürken büyük caddeler ve kısıtlı yollar biraz daha az tercih edilir.
-    const pen = { primary: 1.2, secondary: 1.08, track: 1.3, steps: 1.15, cycleway: 1.1 };
+    const pen = { primary: 1.2, secondary: 1.08, track: 2.5, steps: 1.15, cycleway: 1.1 };
     this.edges = d.e.map(([c, n, f, a, b, g], i) => {
       const p = dec(g); let len = 0, bx = [1e9, 1e9, -1e9, -1e9];
       for (let k = 0; k < p.length; k += 2) { if (k) len += Math.hypot(p[k] - p[k - 2], p[k + 1] - p[k - 1]);
