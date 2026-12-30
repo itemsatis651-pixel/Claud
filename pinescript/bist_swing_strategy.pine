@@ -1,0 +1,172 @@
+// © BIST Swing Sinyal Sistemi - kişisel araştırma/analiz projesi. Yatırım tavsiyesi değildir.
+//
+// ============================================================================
+// BIST Swing Stratejisi v1 (Trend + Kırılım + Hacim + Endeks Filtresi + Temel Skor)
+// ============================================================================
+//
+// KULLANIM: GÜNLÜK (1G) grafikte, BIST hisselerinde. Sadece ALIŞ yönlü
+// (Midas'ta açığa satış yok). Sinyal gün KAPANIŞINDA oluşur, emir ertesi
+// sabah Midas'tan ELLE girilir - backtest de ertesi barın açılışında doldurur.
+//
+// MANTIK:
+//   TEKNİK (hepsi gerekli):
+//     1. Trend     : kapanış > EMA200 ve EMA50 > EMA200
+//     2. Kırılım   : kapanış, önceki N günün en yükseğinin üstünde
+//     3. Hacim     : hacim > ortalama hacim x çarpan
+//     4. RSI       : aşırı şişmiş değil (RSI < üst sınır)
+//     5. Endeks    : XU100 kendi EMA'sının üstünde (piyasa rüzgarı arkada)
+//   TEMEL (5 kriterden en az "min skor" kadarı):
+//     F/K, PD/DD, Özsermaye kârlılığı (ROE), yıllık HBK büyümesi, Borç/Özsermaye
+//   ÇIKIŞ:
+//     ATR takip eden stop (chandelier) altında kapanış VEYA EMA50 altı kapanış
+//
+// DÜRÜSTLÜK / SINIRLAMALAR:
+// - Parametreler HİÇBİR VERİYE OPTİMİZE EDİLMEMİŞTİR; yaygın varsayılanlardır.
+//   Strategy Tester'da birçok hissede deneyin, tek hisseye "uydurmayın".
+// - Temel veriler TradingView'in sağlayıcısından gelir; bazı hisselerde
+//   (özellikle bankalar, holdingler, yeni halka arzlar) bazı kalemler BOŞ
+//   olabilir - boş kalem "geçmedi" sayılır. Gerekirse min skoru düşürün.
+// - Türkiye'de enflasyon muhasebesi (TMS 29) ve yüksek enflasyon nedeniyle
+//   nominal büyüme/ROE yanıltıcı olabilir; eşikler bu yüzden yüksek tutuldu.
+// - Backtestte temel veri geçmişi kısa/eksik olabilir; geçmiş sonuçları
+//   değerlendirirken "Temel filtre" kapalı ve açık iki halini de inceleyin.
+// - BIST'te günlük ±%10 fiyat limiti (tavan/taban) vardır: tavan olan hisse
+//   ertesi gün alınamayabilir, taban olan hissede stop çalışmayabilir.
+// - Geçmiş performans geleceği garanti etmez.
+
+//@version=6
+strategy("BIST Swing v1 (Teknik + Temel)", shorttitle="BIST Swing", overlay=true, initial_capital=100000, default_qty_type=strategy.percent_of_equity, default_qty_value=20, commission_type=strategy.commission.percent, commission_value=0.0, slippage=2, pyramiding=0)
+
+// ---------------------------------------------------------------- Girdiler
+grpT = "Teknik"
+emaFastLen = input.int(50, "EMA hızlı", minval=5, group=grpT)
+emaSlowLen = input.int(200, "EMA yavaş", minval=20, group=grpT)
+breakoutLen = input.int(20, "Kırılım periyodu (gün)", minval=5, group=grpT)
+volLen = input.int(20, "Hacim ortalaması periyodu", minval=5, group=grpT)
+volMult = input.float(1.5, "Hacim çarpanı", minval=1.0, step=0.1, group=grpT)
+rsiLen = input.int(14, "RSI periyodu", minval=2, group=grpT)
+rsiMax = input.float(75, "RSI üst sınır (üstünde alma)", minval=50, maxval=100, group=grpT)
+
+grpE = "Endeks filtresi"
+useIndex = input.bool(true, "XU100 filtresi kullan", group=grpE)
+indexSym = input.symbol("BIST:XU100", "Endeks", group=grpE)
+indexEmaLen = input.int(50, "Endeks EMA", minval=5, group=grpE)
+
+grpF = "Temel"
+useFund = input.bool(true, "Temel filtre kullan", group=grpF)
+minFundScore = input.int(3, "Min temel skor (0-5)", minval=0, maxval=5, group=grpF)
+maxPE = input.float(15, "F/K en fazla", minval=1, group=grpF)
+maxPB = input.float(3, "PD/DD en fazla", minval=0.1, step=0.1, group=grpF)
+minROE = input.float(25, "ROE en az (%)", group=grpF)
+minEpsGrowth = input.float(40, "Yıllık HBK büyümesi en az (%)", group=grpF)
+maxDE = input.float(1.5, "Borç/Özsermaye en fazla", minval=0, step=0.1, group=grpF)
+
+grpR = "Risk / Çıkış"
+atrLen = input.int(22, "ATR periyodu", minval=5, group=grpR)
+initStopMult = input.float(2.0, "İlk stop (ATR x)", minval=0.5, step=0.5, group=grpR)
+trailMult = input.float(3.0, "Takip eden stop (ATR x)", minval=1, step=0.5, group=grpR)
+exitOnEma = input.bool(true, "EMA hızlı altı kapanışta çık", group=grpR)
+capital = input.float(100000, "Sermayen (TL) - lot hesabı için", minval=0, group=grpR)
+riskPct = input.float(1.0, "İşlem başı risk (%)", minval=0.1, maxval=10, step=0.1, group=grpR)
+maxPosPct = input.float(20, "Tek hissede en fazla (%)", minval=1, maxval=100, group=grpR)
+
+// ---------------------------------------------------------------- Teknik
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+atr = ta.atr(atrLen)
+rsi = ta.rsi(close, rsiLen)
+volAvg = ta.sma(volume, volLen)
+prevHigh = ta.highest(high, breakoutLen)[1]
+hh = ta.highest(high, atrLen)
+
+trendOk = close > emaSlow and emaFast > emaSlow
+breakoutOk = close > prevHigh
+volOk = volume > volAvg * volMult
+rsiOk = rsi < rsiMax
+
+indexUp = request.security(indexSym, timeframe.period, close > ta.ema(close, indexEmaLen))
+indexOk = not useIndex or indexUp
+
+techOk = trendOk and breakoutOk and volOk and rsiOk and indexOk
+
+// ---------------------------------------------------------------- Temel
+tid = syminfo.tickerid
+epsTTM = request.financial(tid, "EARNINGS_PER_SHARE_BASIC", "TTM", ignore_invalid_symbol=true)
+bvps = request.financial(tid, "BOOK_VALUE_PER_SHARE", "FQ", ignore_invalid_symbol=true)
+roe = request.financial(tid, "RETURN_ON_EQUITY", "FQ", ignore_invalid_symbol=true)
+de = request.financial(tid, "DEBT_TO_EQUITY", "FQ", ignore_invalid_symbol=true)
+
+pe = epsTTM > 0 ? close / epsTTM : na
+pb = bvps > 0 ? close / bvps : na
+epsYearAgo = epsTTM[252]
+epsGrowth = epsYearAgo > 0 ? (epsTTM / epsYearAgo - 1) * 100 : na
+
+peOk = pe > 0 and pe <= maxPE
+pbOk = pb > 0 and pb <= maxPB
+roeOk = roe >= minROE
+growthOk = epsGrowth >= minEpsGrowth
+deOk = de <= maxDE
+
+fundScore = (peOk ? 1 : 0) + (pbOk ? 1 : 0) + (roeOk ? 1 : 0) + (growthOk ? 1 : 0) + (deOk ? 1 : 0)
+fundOk = not useFund or fundScore >= minFundScore
+
+// ---------------------------------------------------------------- Sinyal / emir
+buySignal = techOk and fundOk
+chandelier = hh - trailMult * atr
+
+var float trail = na
+inPos = strategy.position_size > 0
+bool exitSignal = false
+
+if inPos
+    trail := math.max(nz(trail, chandelier), chandelier)
+    exitSignal := close < trail or (exitOnEma and close < emaFast)
+    if exitSignal
+        strategy.close("AL", comment="SAT")
+        alert(syminfo.ticker + " SAT: çıkış koşulu oluştu, kapanış=" + str.tostring(close, format.mintick), alert.freq_once_per_bar_close)
+else if buySignal
+    trail := close - initStopMult * atr
+    strategy.entry("AL", strategy.long)
+    alert(syminfo.ticker + " AL: teknik + temel onay, kapanış=" + str.tostring(close, format.mintick) + ", stop=" + str.tostring(trail, format.mintick), alert.freq_once_per_bar_close)
+else
+    trail := na
+
+// Lot önerisi: (sermaye x risk%) / (fiyat - stop), tek hisse üst sınırıyla
+stopRef = inPos ? trail : close - initStopMult * atr
+riskPerShare = close - stopRef
+lotsByRisk = riskPerShare > 0 ? math.floor(capital * riskPct / 100 / riskPerShare) : 0
+lotsByCap = math.floor(capital * maxPosPct / 100 / close)
+lots = math.min(lotsByRisk, lotsByCap)
+
+// ---------------------------------------------------------------- Çizim
+plot(emaFast, "EMA hızlı", color=color.orange)
+plot(emaSlow, "EMA yavaş", color=color.blue, linewidth=2)
+plot(trail, "Stop", color=color.red, style=plot.style_linebr, linewidth=2)
+plotshape(buySignal and not inPos, "AL", shape.labelup, location.belowbar, color.green, text="AL", textcolor=color.white, size=size.small)
+plotshape(exitSignal, "SAT", shape.labeldown, location.abovebar, color.red, text="SAT", textcolor=color.white, size=size.small)
+
+// ---------------------------------------------------------------- Panel
+f_txt(float v, string fmt) => na(v) ? "veri yok" : str.tostring(v, fmt)
+f_mark(bool ok) => ok ? "✓" : "✗"
+f_row(table t, int r, string k, string v, color c) =>
+    table.cell(t, 0, r, k, text_color=color.silver, bgcolor=color.black, text_size=size.small, text_halign=text.align_left)
+    table.cell(t, 1, r, v, text_color=c, bgcolor=color.black, text_size=size.small, text_halign=text.align_left)
+
+var table dash = table.new(position.top_right, 2, 12, border_width=1, border_color=color.gray, frame_color=color.gray, frame_width=1)
+
+if barstate.islast
+    string sig = inPos ? (exitSignal ? "SAT" : "TUT") : (buySignal ? "AL" : "BEKLE")
+    color sigCol = sig == "AL" ? color.green : sig == "SAT" ? color.red : sig == "TUT" ? color.teal : color.gray
+    table.cell(dash, 0, 0, "SİNYAL", text_color=color.white, bgcolor=color.black, text_size=size.normal)
+    table.cell(dash, 1, 0, sig, text_color=color.white, bgcolor=sigCol, text_size=size.large)
+    f_row(dash, 1, "Trend (EMA)", f_mark(trendOk), trendOk ? color.lime : color.red)
+    f_row(dash, 2, "Kırılım " + str.tostring(breakoutLen) + "g", f_mark(breakoutOk) + "  " + str.tostring(prevHigh, format.mintick), breakoutOk ? color.lime : color.red)
+    f_row(dash, 3, "Hacim", f_mark(volOk) + "  x" + f_txt(volume / volAvg, "#.##"), volOk ? color.lime : color.red)
+    f_row(dash, 4, "RSI", f_mark(rsiOk) + "  " + f_txt(rsi, "#"), rsiOk ? color.lime : color.red)
+    f_row(dash, 5, "XU100", useIndex ? f_mark(indexUp) : "kapalı", indexOk ? color.lime : color.red)
+    f_row(dash, 6, "TEMEL SKOR", str.tostring(fundScore) + "/5" + (useFund ? "" : " (kapalı)"), fundOk ? color.lime : color.red)
+    f_row(dash, 7, "F/K | PD/DD", f_txt(pe, "#.#") + " | " + f_txt(pb, "#.##"), peOk and pbOk ? color.lime : color.white)
+    f_row(dash, 8, "ROE % | Borç/Öz", f_txt(roe, "#.#") + " | " + f_txt(de, "#.##"), roeOk and deOk ? color.lime : color.white)
+    f_row(dash, 9, "HBK büyüme %", f_txt(epsGrowth, "#"), growthOk ? color.lime : color.white)
+    f_row(dash, 10, "Stop", f_txt(stopRef, "#.##"), color.orange)
+    f_row(dash, 11, "Önerilen lot", str.tostring(lots), color.yellow)
